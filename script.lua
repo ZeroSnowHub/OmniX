@@ -3478,13 +3478,41 @@ local function bootOmniXHub()
 	if type(globalEnv) == "table" then globalEnv.__OMNIX_HUB_CLEANUP = cleanShutdown end
 	if type(Window.OnDestroy) == "function" then pcall(Window.OnDestroy, Window, cleanShutdown) end
 
+	local uiWarnings = {}
 	local function safeCall(tag, fn, ...)
 		local ok, res = pcall(fn, ...)
 		if not ok then
-			warn("[OmniX Hub] " .. tostring(tag) .. ": " .. tostring(res))
+			local msg = tostring(tag) .. ": " .. tostring(res)
+			table.insert(uiWarnings, msg)
+			warn("[OmniX Hub] " .. msg)
 			return nil
 		end
 		return res
+	end
+
+	local function safeTab(title, icon)
+		local tab = safeCall("Tab:" .. tostring(title), function()
+			return Window:Tab({ Title = title, Icon = icon })
+		end)
+		if not tab and icon ~= nil then
+			tab = safeCall("TabNoIcon:" .. tostring(title), function()
+				return Window:Tab({ Title = title })
+			end)
+		end
+		return tab
+	end
+
+	local function safeSection(tab, title, icon)
+		if not tab then return nil end
+		local sec = safeCall("Section:" .. tostring(title), function()
+			return tab:Section({ Title = title, Icon = icon, Box = true, Opened = true })
+		end)
+		if not sec then
+			sec = safeCall("SectionSimple:" .. tostring(title), function()
+				return tab:Section({ Title = title, Opened = true })
+			end)
+		end
+		return sec or tab
 	end
 
 	local function addSavedToggle(sec, key, cfg)
@@ -3515,7 +3543,11 @@ local function bootOmniXHub()
 
 	local function addSavedDropdown(sec, key, cfg)
 		local vals = (type(cfg.Values) == "table" and #cfg.Values > 0) and cfg.Values or { cfg.Default or "None" }
-		local initVal = SettingsStore.Get(key, cfg.Default or vals[1])
+		local fallback = (cfg.Default and table.find(vals, cfg.Default)) and cfg.Default or vals[1]
+		local initVal = SettingsStore.Get(key, fallback)
+		if type(initVal) ~= "string" or not table.find(vals, initVal) then
+			initVal = fallback
+		end
 		if initVal ~= nil and cfg.Apply then pcall(cfg.Apply, initVal) end
 		local widget
 		widget = safeCall("Dropdown:" .. tostring(cfg.Title), function()
@@ -3548,10 +3580,13 @@ local function bootOmniXHub()
 
 	-- Tab 1: Farm & Boss
 	local function buildFarmBossTab()
-		local tab = Window:Tab({ Title = "Farm & Boss", Icon = "swords" })
-		StatusParagraph = tab:Paragraph({ Title = "Status", Desc = "Mode: Idle | Target: None\nAlien: Human (Lv 0)" })
+		local tab = safeTab("Farm & Boss", "swords")
+		if not tab then return nil end
+		StatusParagraph = safeCall("Paragraph:Status", function()
+			return tab:Paragraph({ Title = "Status", Desc = "Mode: Idle | Target: None\nAlien: Human (Lv 0)" })
+		end)
 
-		local faSec = tab:Section({ Title = "Fast Attack", Icon = "zap", Box = true, Opened = true })
+		local faSec = safeSection(tab, "Fast Attack", "zap")
 		addSavedToggle(faSec, "FastAttackEnabled", {
 			Title = "Fast Attack",
 			Default = false,
@@ -3584,7 +3619,7 @@ local function bootOmniXHub()
 			Apply = function(v) Combat.Config({ FastAttack = { ClientNoCooldowns = v } }) end,
 		})
 
-		local farmSec = tab:Section({ Title = "Farm Mobs & Boss", Icon = "crosshair", Box = true, Opened = true })
+		local farmSec = safeSection(tab, "Farm Mobs & Boss", "crosshair")
 		addSavedToggle(farmSec, "FarmEnabled", {
 			Title = "Auto Farm",
 			Default = false,
@@ -3603,7 +3638,7 @@ local function bootOmniXHub()
 			Apply = function(v) AutoEngine.Config.PositionMode = v end,
 		})
 
-		local bossSec = tab:Section({ Title = "Auto Boss", Icon = "crown", Box = true, Opened = true })
+		local bossSec = safeSection(tab, "Auto Boss", "crown")
 		addSavedToggle(bossSec, "AutoBossEnabled", {
 			Title = "Auto Boss",
 			Default = false,
@@ -3640,8 +3675,9 @@ local function bootOmniXHub()
 
 	-- Tab 2: Auto Quest (TP & Accept Only)
 	local function buildAutoQuestTab()
-		local tab = Window:Tab({ Title = "Auto Quest", Icon = "scroll" })
-		local qSec = tab:Section({ Title = "Auto Quest (TP & Accept)", Icon = "scroll", Box = true, Opened = true })
+		local tab = safeTab("Auto Quest", "scroll")
+		if not tab then return nil end
+		local qSec = safeSection(tab, "Auto Quest (TP & Accept)", "scroll")
 
 		local questLabels = safeGetQuestLabels()
 		addSavedToggle(qSec, "AutoQuestEnabled", {
@@ -3686,8 +3722,9 @@ local function bootOmniXHub()
 
 	-- Tab 3: Auto Raid
 	local function buildAutoRaidTab()
-		local tab = Window:Tab({ Title = "Auto Raid", Icon = "shield" })
-		local raidSec = tab:Section({ Title = "Auto Raid (Auto Retry)", Icon = "shield", Box = true, Opened = true })
+		local tab = safeTab("Auto Raid", "shield")
+		if not tab then return nil end
+		local raidSec = safeSection(tab, "Auto Raid (Auto Retry)", "shield")
 
 		local missionLabels = safeCall("GetMissionLabels", AutoEngine.GetMissionLabels) or { "Drones_1 (Lv 0)" }
 		addSavedToggle(raidSec, "AutoRaidEnabled", {
@@ -3730,8 +3767,9 @@ local function bootOmniXHub()
 
 	-- Tab 4: Auto Mastery, Infinite Morph & Config
 	local function buildAutoMasteryTab()
-		local tab = Window:Tab({ Title = "Auto Mastery", Icon = "watch" })
-		local mastSec = tab:Section({ Title = "Auto Mastery & Morph", Icon = "watch", Box = true, Opened = true })
+		local tab = safeTab("Auto Mastery", "watch")
+		if not tab then return nil end
+		local mastSec = safeSection(tab, "Auto Mastery & Morph", "watch")
 
 		local knownAliens = safeGetAllAliens()
 		addSavedToggle(mastSec, "AutoMasteryEnabled", {
@@ -3778,7 +3816,7 @@ local function bootOmniXHub()
 			})
 		end)
 
-		local cfgSec = tab:Section({ Title = "Config", Icon = "save", Box = true, Opened = true })
+		local cfgSec = safeSection(tab, "Config", "save")
 		safeCall("Button:Save Config", function()
 			cfgSec:Button({
 				Title = "Save Config",
@@ -3847,14 +3885,18 @@ local function bootOmniXHub()
 			pcall(function()
 				if StatusParagraph then
 					local ae = AutoEngine.GetStatus()
-					StatusParagraph:SetDesc(string.format(
+					local desc = string.format(
 						"Mode: %s | Target: %s\nAlien: %s (%s Lv %d)",
 						tostring(ae.StatusText),
 						tostring(ae.TargetName),
 						tostring(ae.EquippedAlien),
 						tostring(ae.SelectedAlien),
 						tonumber(ae.MasteryLevel) or 0
-					))
+					)
+					if #uiWarnings > 0 then
+						desc = desc .. "\nUI Warn: " .. tostring(uiWarnings[1])
+					end
+					StatusParagraph:SetDesc(desc)
 				end
 			end)
 			task.wait(0.75)
