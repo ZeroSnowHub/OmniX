@@ -111,13 +111,20 @@ local Core = (function()
 		end
 		local inst = M.ResolvePath(M.ReplicatedStorage, ...)
 		if inst and inst:IsA("ModuleScript") then
-			local ok, res = pcall(require, inst)
-			if ok and res ~= nil then
+			local done, ok, res = false, false, nil
+			task.spawn(function()
+				ok, res = pcall(require, inst)
+				done = true
+			end)
+			local t0 = os.clock()
+			while not done and os.clock() - t0 < 0.35 do
+				task.wait(0.02)
+			end
+			if done and ok and res ~= nil then
 				modCache[cacheKey] = res
 				return res
 			end
 		end
-		modCache[cacheKey] = false
 		return nil
 	end
 
@@ -2413,6 +2420,20 @@ local AutoEngine = (function()
 		}
 	end
 
+	local function isQuestInThisPlace(qMod, def)
+		if type(def) ~= "table" then
+			return false
+		end
+		if type(qMod) ~= "table" or type(qMod.InThisPlace) ~= "function" then
+			return true
+		end
+		local ok, res = pcall(qMod.InThisPlace, def)
+		if ok then
+			return res == true
+		end
+		return true
+	end
+
 	function M.GetQuestLabels()
 		local labels = { "Auto (Available)" }
 		table.clear(M.State.QuestLabelToId)
@@ -2422,7 +2443,7 @@ local AutoEngine = (function()
 		end
 		local ids = {}
 		for qid, def in pairs(qMod.List) do
-			if type(def) == "table" and (type(qMod.InThisPlace) ~= "function" or qMod.InThisPlace(def)) then
+			if isQuestInThisPlace(qMod, def) then
 				table.insert(ids, qid)
 			end
 		end
@@ -2541,7 +2562,7 @@ local AutoEngine = (function()
 		if req == "Auto" or not qMod.List[req] then
 			local ids = {}
 			for qid, def in pairs(qMod.List) do
-				if type(def) == "table" and (type(qMod.InThisPlace) ~= "function" or qMod.InThisPlace(def)) then
+				if isQuestInThisPlace(qMod, def) then
 					table.insert(ids, qid)
 				end
 			end
@@ -2549,7 +2570,11 @@ local AutoEngine = (function()
 				pcall(qMod.Sort, ids)
 			end
 			for _, qid in ipairs(ids) do
-				local status = type(qMod.Status) == "function" and qMod.Status(qid, st) or "Available"
+				local status = "Available"
+				if type(qMod.Status) == "function" then
+					local sOk, sVal = pcall(qMod.Status, qid, st)
+					if sOk and sVal ~= nil then status = sVal end
+				end
 				if status == "Ready" then
 					Core.SendUIManager("Quests", "Claim", qid)
 				elseif status == "Available" or status == "Replay" then
@@ -3178,8 +3203,8 @@ local function bootOmniXHub()
 		end
 
 		local urls = {
-			"https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
 			"https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua",
+			"https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
 			"https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
 		}
 		local loaderFn = (type(loadstring) == "function" and loadstring) or load
@@ -3441,7 +3466,11 @@ local function bootOmniXHub()
 		table.clear(ActiveThreads)
 		pcall(Combat.Destroy)
 		pcall(AutoEngine.Stop)
+		Core.ClearMasteryPad()
 		Core.SetNoClip(nil, false)
+		if type(Window) == "table" and type(Window.Destroy) == "function" and not Window.Destroyed then
+			pcall(Window.Destroy, Window)
+		end
 		clearStaleWindUIState()
 		if type(globalEnv) == "table" then globalEnv.__OMNIX_HUB_CLEANUP = nil end
 	end
@@ -3449,51 +3478,69 @@ local function bootOmniXHub()
 	if type(globalEnv) == "table" then globalEnv.__OMNIX_HUB_CLEANUP = cleanShutdown end
 	if type(Window.OnDestroy) == "function" then pcall(Window.OnDestroy, Window, cleanShutdown) end
 
+	local function safeCall(tag, fn, ...)
+		local ok, res = pcall(fn, ...)
+		if not ok then
+			warn("[OmniX Hub] " .. tostring(tag) .. ": " .. tostring(res))
+			return nil
+		end
+		return res
+	end
+
 	local function addSavedToggle(sec, key, cfg)
 		local initVal = SettingsStore.Get(key, cfg.Default == true) == true
 		if cfg.Apply then pcall(cfg.Apply, initVal) end
 		local widget
-		widget = sec:Toggle({
-			Title = cfg.Title,
-			Value = initVal,
-			Callback = function(v)
-				local b = (v == true)
-				if cfg.Apply then pcall(cfg.Apply, b) end
-				SettingsStore.RecordChange(key, b, widget)
-			end,
-		})
-		SettingsStore.RegisterBinding(key, {
-			Widget = widget,
-			Default = cfg.Default == true,
-			ApplyEffect = cfg.Apply,
-			ApplyToWidget = function(v) pcall(widget.Set, widget, v == true, false) end,
-		})
+		widget = safeCall("Toggle:" .. tostring(cfg.Title), function()
+			return sec:Toggle({
+				Title = cfg.Title,
+				Value = initVal,
+				Callback = function(v)
+					local b = (v == true)
+					if cfg.Apply then pcall(cfg.Apply, b) end
+					SettingsStore.RecordChange(key, b, widget)
+				end,
+			})
+		end)
+		if widget then
+			SettingsStore.RegisterBinding(key, {
+				Widget = widget,
+				Default = cfg.Default == true,
+				ApplyEffect = cfg.Apply,
+				ApplyToWidget = function(v) pcall(widget.Set, widget, v == true, false) end,
+			})
+		end
 		return widget
 	end
 
 	local function addSavedDropdown(sec, key, cfg)
-		local initVal = SettingsStore.Get(key, cfg.Default)
+		local vals = (type(cfg.Values) == "table" and #cfg.Values > 0) and cfg.Values or { cfg.Default or "None" }
+		local initVal = SettingsStore.Get(key, cfg.Default or vals[1])
 		if initVal ~= nil and cfg.Apply then pcall(cfg.Apply, initVal) end
 		local widget
-		widget = sec:Dropdown({
-			Title = cfg.Title,
-			Values = cfg.Values,
-			Value = initVal,
-			Callback = function(v)
-				if cfg.Apply then pcall(cfg.Apply, v) end
-				SettingsStore.RecordChange(key, v, widget)
-			end,
-		})
-		SettingsStore.RegisterBinding(key, {
-			Widget = widget,
-			Default = cfg.Default,
-			ApplyEffect = cfg.Apply,
-			ApplyToWidget = function(v)
-				if v ~= nil and type(widget.Select) == "function" then
-					pcall(widget.Select, widget, v)
-				end
-			end,
-		})
+		widget = safeCall("Dropdown:" .. tostring(cfg.Title), function()
+			return sec:Dropdown({
+				Title = cfg.Title,
+				Values = vals,
+				Value = initVal,
+				Callback = function(v)
+					if cfg.Apply then pcall(cfg.Apply, v) end
+					SettingsStore.RecordChange(key, v, widget)
+				end,
+			})
+		end)
+		if widget then
+			SettingsStore.RegisterBinding(key, {
+				Widget = widget,
+				Default = cfg.Default or vals[1],
+				ApplyEffect = cfg.Apply,
+				ApplyToWidget = function(v)
+					if v ~= nil and type(widget.Select) == "function" then
+						pcall(widget.Select, widget, v)
+					end
+				end,
+			})
+		end
 		return widget
 	end
 
@@ -3572,44 +3619,67 @@ local function bootOmniXHub()
 		return tab
 	end
 
+	local function safeGetQuestLabels()
+		local ok, res = pcall(AutoEngine.GetQuestLabels)
+		if ok and type(res) == "table" and #res > 0 then
+			return res
+		end
+		return { "Auto (Available)" }
+	end
+
+	local function safeGetAllAliens()
+		local ok, res = pcall(AutoEngine.GetAllKnownAliens)
+		if ok and type(res) == "table" and #res > 0 then
+			return res
+		end
+		return { "heatblast" }
+	end
+
+	local questDrop = nil
+	local alienDrop = nil
+
 	-- Tab 2: Auto Quest (TP & Accept Only)
 	local function buildAutoQuestTab()
 		local tab = Window:Tab({ Title = "Auto Quest", Icon = "scroll" })
 		local qSec = tab:Section({ Title = "Auto Quest (TP & Accept)", Icon = "scroll", Box = true, Opened = true })
 
-		local questLabels = AutoEngine.GetQuestLabels()
+		local questLabels = safeGetQuestLabels()
 		addSavedToggle(qSec, "AutoQuestEnabled", {
 			Title = "Auto Quest",
 			Default = false,
 			Apply = function(v) AutoEngine.Config.AutoQuestEnabled = v end,
 		})
-		local questDrop = addSavedDropdown(qSec, "SelectedQuest", {
+		questDrop = addSavedDropdown(qSec, "SelectedQuest", {
 			Title = "Select Quest",
 			Values = questLabels,
 			Default = questLabels[1] or "Auto (Available)",
 			Apply = function(v) AutoEngine.Config.SelectedQuest = v end,
 		})
-		qSec:Button({
-			Title = "Accept Quest Now",
-			Icon = "play",
-			Callback = function()
-				task.spawn(function()
-					AutoEngine.AcceptQuestNow(AutoEngine.ResolveQuestId(AutoEngine.Config.SelectedQuest))
-				end)
-				notify("Auto Quest", "TP & Accept: " .. tostring(AutoEngine.Config.SelectedQuest), "scroll", 2)
-			end,
-		})
-		qSec:Button({
-			Title = "Refresh Quests",
-			Icon = "refresh-cw",
-			Callback = function()
-				local refreshed = AutoEngine.GetQuestLabels()
-				if questDrop and type(questDrop.Refresh) == "function" then
-					pcall(questDrop.Refresh, questDrop, refreshed)
-				end
-				notify("Quests Refreshed", "Found " .. tostring(math.max(0, #refreshed - 1)) .. " quests.", "scroll", 2)
-			end,
-		})
+		safeCall("Button:Accept Quest Now", function()
+			qSec:Button({
+				Title = "Accept Quest Now",
+				Icon = "play",
+				Callback = function()
+					task.spawn(function()
+						AutoEngine.AcceptQuestNow(AutoEngine.ResolveQuestId(AutoEngine.Config.SelectedQuest))
+					end)
+					notify("Auto Quest", "TP & Accept: " .. tostring(AutoEngine.Config.SelectedQuest), "scroll", 2)
+				end,
+			})
+		end)
+		safeCall("Button:Refresh Quests", function()
+			qSec:Button({
+				Title = "Refresh Quests",
+				Icon = "refresh-cw",
+				Callback = function()
+					local refreshed = safeGetQuestLabels()
+					if questDrop and type(questDrop.Refresh) == "function" then
+						pcall(questDrop.Refresh, questDrop, refreshed)
+					end
+					notify("Quests Refreshed", "Found " .. tostring(math.max(0, #refreshed - 1)) .. " quests.", "scroll", 2)
+				end,
+			})
+		end)
 
 		return tab
 	end
@@ -3619,7 +3689,7 @@ local function bootOmniXHub()
 		local tab = Window:Tab({ Title = "Auto Raid", Icon = "shield" })
 		local raidSec = tab:Section({ Title = "Auto Raid (Auto Retry)", Icon = "shield", Box = true, Opened = true })
 
-		local missionLabels = AutoEngine.GetMissionLabels()
+		local missionLabels = safeCall("GetMissionLabels", AutoEngine.GetMissionLabels) or { "Drones_1 (Lv 0)" }
 		addSavedToggle(raidSec, "AutoRaidEnabled", {
 			Title = "Auto Raid",
 			Default = false,
@@ -3642,16 +3712,18 @@ local function bootOmniXHub()
 			Default = "Local",
 			Apply = function(v) AutoEngine.Config.SessionMode = v end,
 		})
-		raidSec:Button({
-			Title = "Join Raid Now",
-			Icon = "play",
-			Callback = function()
-				task.spawn(function()
-					AutoEngine.JoinSelectedRaidNow()
-				end)
-				notify("Auto Raid", "Queued: " .. tostring(AutoEngine.Config.SelectedMission), "shield", 2)
-			end,
-		})
+		safeCall("Button:Join Raid Now", function()
+			raidSec:Button({
+				Title = "Join Raid Now",
+				Icon = "play",
+				Callback = function()
+					task.spawn(function()
+						AutoEngine.JoinSelectedRaidNow()
+					end)
+					notify("Auto Raid", "Queued: " .. tostring(AutoEngine.Config.SelectedMission), "shield", 2)
+				end,
+			})
+		end)
 
 		return tab
 	end
@@ -3661,7 +3733,7 @@ local function bootOmniXHub()
 		local tab = Window:Tab({ Title = "Auto Mastery", Icon = "watch" })
 		local mastSec = tab:Section({ Title = "Auto Mastery & Morph", Icon = "watch", Box = true, Opened = true })
 
-		local knownAliens = AutoEngine.GetAllKnownAliens()
+		local knownAliens = safeGetAllAliens()
 		addSavedToggle(mastSec, "AutoMasteryEnabled", {
 			Title = "Auto Mastery (Safe Spot)",
 			Default = false,
@@ -3672,7 +3744,7 @@ local function bootOmniXHub()
 			Default = false,
 			Apply = function(v) AutoEngine.Config.InfiniteMorphEnabled = v end,
 		})
-		local alienDrop = addSavedDropdown(mastSec, "SelectedAlien", {
+		alienDrop = addSavedDropdown(mastSec, "SelectedAlien", {
 			Title = "Select Alien",
 			Values = knownAliens,
 			Default = knownAliens[1] or "heatblast",
@@ -3692,56 +3764,81 @@ local function bootOmniXHub()
 			Default = true,
 			Apply = function(v) AutoEngine.Config.AutoMorphKeep = v end,
 		})
-		mastSec:Button({
-			Title = "Refresh Aliens",
-			Icon = "refresh-cw",
-			Callback = function()
-				local refreshed = AutoEngine.GetAllKnownAliens()
-				if alienDrop and type(alienDrop.Refresh) == "function" then
-					pcall(alienDrop.Refresh, alienDrop, refreshed)
-				end
-				notify("Aliens Refreshed", "Found " .. tostring(#refreshed) .. " aliens.", "watch", 2)
-			end,
-		})
+		safeCall("Button:Refresh Aliens", function()
+			mastSec:Button({
+				Title = "Refresh Aliens",
+				Icon = "refresh-cw",
+				Callback = function()
+					local refreshed = safeGetAllAliens()
+					if alienDrop and type(alienDrop.Refresh) == "function" then
+						pcall(alienDrop.Refresh, alienDrop, refreshed)
+					end
+					notify("Aliens Refreshed", "Found " .. tostring(#refreshed) .. " aliens.", "watch", 2)
+				end,
+			})
+		end)
 
 		local cfgSec = tab:Section({ Title = "Config", Icon = "save", Box = true, Opened = true })
-		cfgSec:Button({
-			Title = "Save Config",
-			Icon = "save",
-			Callback = function()
-				SettingsStore.Save()
-				notify("Config Saved", SettingsStore.FilePath, "check", 2)
-			end,
-		})
-		cfgSec:Button({
-			Title = "Reset Config",
-			Icon = "rotate-ccw",
-			Callback = function()
-				SettingsStore.ResetDefaults()
-				notify("Config Reset", "All toggles reset & saved.", "rotate-ccw", 2)
-			end,
-		})
-		cfgSec:Button({
-			Title = "Unload Hub",
-			Icon = "power",
-			Callback = cleanShutdown,
-		})
+		safeCall("Button:Save Config", function()
+			cfgSec:Button({
+				Title = "Save Config",
+				Icon = "save",
+				Callback = function()
+					SettingsStore.Save()
+					notify("Config Saved", SettingsStore.FilePath, "check", 2)
+				end,
+			})
+		end)
+		safeCall("Button:Reset Config", function()
+			cfgSec:Button({
+				Title = "Reset Config",
+				Icon = "rotate-ccw",
+				Callback = function()
+					SettingsStore.ResetDefaults()
+					notify("Config Reset", "All toggles reset & saved.", "rotate-ccw", 2)
+				end,
+			})
+		end)
+		safeCall("Button:Unload Hub", function()
+			cfgSec:Button({
+				Title = "Unload Hub",
+				Icon = "power",
+				Callback = cleanShutdown,
+			})
+		end)
 
 		return tab
 	end
 
 	SettingsStore.IsApplying = true
-	local firstTab = buildFarmBossTab()
-	buildAutoQuestTab()
-	buildAutoRaidTab()
-	buildAutoMasteryTab()
+	local firstTab = safeCall("Tab:Farm & Boss", buildFarmBossTab)
+	safeCall("Tab:Auto Quest", buildAutoQuestTab)
+	safeCall("Tab:Auto Raid", buildAutoRaidTab)
+	safeCall("Tab:Auto Mastery", buildAutoMasteryTab)
 	SettingsStore.IsApplying = false
 
-	if type(firstTab.Select) == "function" then
+	if firstTab and type(firstTab.Select) == "function" then
 		pcall(firstTab.Select, firstTab)
 	elseif type(Window.SelectTab) == "function" then
 		pcall(Window.SelectTab, Window, 1)
 	end
+
+	table.insert(ActiveThreads, task.spawn(function()
+		task.wait(3.0)
+		if not alive then return end
+		if questDrop and type(questDrop.Refresh) == "function" then
+			local ql = safeGetQuestLabels()
+			if #ql > 1 then
+				pcall(questDrop.Refresh, questDrop, ql)
+			end
+		end
+		if alienDrop and type(alienDrop.Refresh) == "function" then
+			local al = safeGetAllAliens()
+			if #al > 1 then
+				pcall(alienDrop.Refresh, alienDrop, al)
+			end
+		end
+	end))
 
 	SettingsStore.Save()
 
